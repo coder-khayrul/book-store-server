@@ -218,6 +218,64 @@ app.get("/api/books/:id", async (req, res, next) => {
   }
 });
 
+app.get("/api/orders", requireFirebaseUser, async (req, res, next) => {
+  try {
+    if (req.user.email_verified !== true || typeof req.user.email !== "string") {
+      throw httpError(403, "Verify your email address to view your order history.");
+    }
+
+    const email = req.user.email.trim();
+    if (!email) {
+      throw httpError(403, "A verified email address is required to view your order history.");
+    }
+
+    const { authorExpression, authorsJoin } = await getBookAuthorSchema();
+    const [rows] = await db.execute(
+      `SELECT o.order_id AS orderId, o.status, o.total_amount AS totalAmount,
+              oi.book_id AS bookId, oi.price AS unitPrice, oi.quantity,
+              b.title, ${authorExpression} AS author, b.image
+       FROM customers c
+       INNER JOIN orders o ON o.customer_id = c.customer_id
+       LEFT JOIN order_items oi ON oi.order_id = o.order_id
+       LEFT JOIN books b ON b.book_id = oi.book_id
+       ${authorsJoin}
+       WHERE c.email = ?
+       ORDER BY o.order_id DESC, oi.book_id ASC`,
+      [email]
+    );
+
+    const ordersById = new Map();
+    for (const row of rows) {
+      const orderId = Number(row.orderId);
+      let order = ordersById.get(orderId);
+      if (!order) {
+        order = {
+          orderId,
+          status: row.status,
+          totalAmount: String(row.totalAmount),
+          items: [],
+        };
+        ordersById.set(orderId, order);
+      }
+
+      if (row.bookId !== null) {
+        order.items.push({
+          bookId: Number(row.bookId),
+          title: row.title || "Book no longer available",
+          author: row.author || "",
+          image: row.image || "",
+          unitPrice: String(row.unitPrice),
+          quantity: Number(row.quantity),
+        });
+      }
+    }
+
+    return res.json({ orders: Array.from(ordersById.values()) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 app.post("/api/orders", requireFirebaseUser, async (req, res, next) => {
   let connection;
   try {

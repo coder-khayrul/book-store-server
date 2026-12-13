@@ -32,6 +32,8 @@ the client `.env` or use a `VITE_` prefix for credentials.
 
 - `GET /api/books` returns all books ordered by newest ID.
 - `GET /api/books/:id` returns one book, or a 404 response if it does not exist.
+- `GET /api/orders` requires a verified Firebase ID token and returns the signed-in
+  customer's order history and purchased books.
 
 ## Checkout
 
