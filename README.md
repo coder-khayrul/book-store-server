@@ -13,10 +13,12 @@
    If your database already has the old `book_loves` table from the earlier
    migrations 004/005, apply `migrations/006_book_love_counter.sql` once to
    preserve those totals and remove that table instead.
-7. Set the MySQL credentials in `.env` if they differ from the defaults.
-8. Configure Firebase Admin credentials as described below.
-9. From this folder, run `npm install` once, then `npm run dev` (or `npm start`).
-10. The API listens on `http://localhost:5000` by default.
+7. Apply `migrations/007_categories.sql` once to create standalone categories
+   and link existing books to their current category names.
+8. Set the MySQL credentials in `.env` if they differ from the defaults.
+9. Configure Firebase Admin credentials as described below.
+10. From this folder, run `npm install` once, then `npm run dev` (or `npm start`).
+11. The API listens on `http://localhost:5000` by default.
 
 The client uses `http://localhost:5000/api` by default. To change it, set
 `VITE_API_URL` in the client's environment and restart the Vite dev server.
@@ -34,6 +36,26 @@ or use Application Default Credentials in a supported hosting environment.
 Keep the service-account file private and out of source control. Never put it in
 the client `.env` or use a `VITE_` prefix for credentials.
 
+## Admin access
+
+Set `ADMIN_EMAILS` in the server `.env` to a comma-separated list of verified
+Firebase account email addresses, for example `ADMIN_EMAILS=admin@example.com`.
+Only those accounts can access `/admin` or the `/api/admin/*` management
+endpoints. The server verifies each Firebase ID token and checks the allowlist;
+the client-side dashboard link is not an authorization boundary. Restart the
+server after changing the allowlist.
+
+The admin dashboard can view customers and orders, update order/payment
+statuses, manage book inventory, and add, edit, or delete books, categories, and
+authors. Inventory quantity updates synchronize `books.quantity`,
+`books.is_stock`, and `inventory.stock_quantity`. Categories are stored
+independently of books, and a category cannot be deleted while books are
+assigned to it. Deleting an author also deletes their books, reviews, and
+matching order-item records; order totals and payment records remain. Standalone
+books referenced by existing orders or reviews cannot be deleted.
+The Analytics section counts only orders marked `Paid` toward revenue and
+best-selling book totals, and charts paid sales over the last six months.
+
 ## Book endpoints
 
 - `GET /api/books` returns all books ordered by newest ID.
@@ -45,8 +67,11 @@ the client `.env` or use a `VITE_` prefix for credentials.
   The client tracks liked book IDs in browser storage to prevent duplicate
   likes in that browser; no customer identity is stored on the server.
 - `GET /api/books/:id` returns one book, or a 404 response if it does not exist.
+- `GET /api/categories` returns categories independently of whether they contain books.
 - `GET /api/authors` returns author names, biographies, and optional image URLs.
 - `GET /api/stats` returns live book, author, category, and customer counts.
+- `PATCH /api/admin/inventory/:id` requires an authorized admin token and updates
+  the book quantity and its matching inventory stock within a transaction.
 - `GET /api/orders` requires a verified Firebase ID token and returns the signed-in
   customer's order history and purchased books.
 

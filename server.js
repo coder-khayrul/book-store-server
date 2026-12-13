@@ -24,6 +24,12 @@ if (getApps().length === 0) {
   });
 }
 const firebaseAuth = getAuth();
+const adminEmails = new Set(
+  (process.env.ADMIN_EMAILS || "")
+    .split(",")
+    .map((email) => email.trim().toLowerCase())
+    .filter(Boolean)
+);
 
 app.use(cors());
 app.use(express.json());
@@ -40,12 +46,14 @@ async function getBookAuthorSchema() {
   if (columnNames.has("author")) {
     bookAuthorSchema = {
       authorExpression: "b.author",
+      authorColumn: "author",
       authorsJoin: "",
       authorBookMatch: "LOWER(TRIM(b.author)) = LOWER(TRIM(a.author_name))",
     };
   } else if (columnNames.has("author_id")) {
     bookAuthorSchema = {
       authorExpression: "a.author_name",
+      authorColumn: "author_id",
       authorsJoin: "LEFT JOIN authors a ON a.author_id = b.author_id",
       authorBookMatch: "b.author_id = a.author_id",
     };
@@ -60,10 +68,11 @@ async function getWeeklyFeaturedBooks() {
   const { authorExpression, authorsJoin } = await getBookAuthorSchema();
   const [books] = await db.execute(
     `SELECT b.book_id, b.title, ${authorExpression} AS author, b.description,
-            b.category, b.price, b.is_stock, b.image, b.gallery_images,
+            c.category_name AS category, b.price, b.is_stock, b.image, b.gallery_images,
             b.quantity, b.love_count
      FROM books b
      ${authorsJoin}
+     LEFT JOIN categories c ON c.category_id = b.category_id
      ORDER BY b.love_count DESC, b.book_id DESC
      LIMIT 4`
   );
@@ -127,6 +136,694 @@ async function setBookLove(req, res, next, liked) {
     });
   } catch (error) {
     return next(error);
+  }
+}
+
+function isAdminUser(user) {
+  return user?.email_verified === true
+    && typeof user.email === "string"
+    && adminEmails.has(user.email.trim().toLowerCase());
+}
+
+function requireAdminUser(req, res, next) {
+  return requireFirebaseUser("Sign in before managing the store.")(req, res, (error) => {
+    if (error) return next(error);
+    if (!isAdminUser(req.user)) {
+      return res.status(403).json({ error: "Admin access is not enabled for this account." });
+    }
+    res.set("Cache-Control", "no-store");
+    return next();
+  });
+}
+
+function validateAdminBook(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw httpError(400, "Provide valid book details.");
+  }
+
+  const title = typeof body.title === "string" ? body.title.trim() : "";
+  const categoryId = Number(body.categoryId);
+  const description = typeof body.description === "string" ? body.description.trim() : "";
+  const image = typeof body.image === "string" ? body.image.trim() : "";
+  const authorId = Number(body.authorId);
+  const price = Number(body.price);
+  const quantity = body.quantity;
+  const galleryImages = body.galleryImages ?? [];
+
+  if (!title || title.length > 255) {
+    throw httpError(400, "Book title is required and must be at most 255 characters.");
+  }
+  if (!Number.isSafeInteger(authorId) || authorId < 1) {
+    throw httpError(400, "Choose a valid author.");
+  }
+  if (!Number.isSafeInteger(categoryId) || categoryId < 1) {
+    throw httpError(400, "Choose a valid book category.");
+  }
+  if (!Number.isFinite(price) || price <= 0 || price > 99999999.99) {
+    throw httpError(400, "Book price must be greater than zero and within the supported range.");
+  }
+  if (!Number.isSafeInteger(quantity) || quantity < 0 || quantity > 2147483647) {
+    throw httpError(400, "Stock quantity must be a non-negative whole number.");
+  }
+  if (description.length > 65535) {
+    throw httpError(400, "Book description is too long.");
+  }
+  if (image.length > 500) {
+    throw httpError(400, "The cover image URL must be at most 500 characters.");
+  }
+  if (
+    !Array.isArray(galleryImages)
+    || galleryImages.length > 20
+    || galleryImages.some((galleryImage) => (
+      typeof galleryImage !== "string" || galleryImage.trim().length > 500
+    ))
+  ) {
+    throw httpError(400, "Provide up to 20 valid gallery image URLs.");
+  }
+
+  return {
+    title,
+    authorId,
+    description,
+    categoryId,
+    price: price.toFixed(2),
+    quantity,
+    image,
+    galleryImages: galleryImages.map((galleryImage) => galleryImage.trim()).filter(Boolean),
+  };
+}
+
+async function getAdminBooks() {
+  const schema = await getBookAuthorSchema();
+  const { authorExpression, authorsJoin } = schema;
+  const authorIdExpression = schema.authorColumn === "author_id"
+    ? "b.author_id"
+    : "(SELECT author_id FROM authors WHERE LOWER(TRIM(author_name)) = LOWER(TRIM(b.author)) LIMIT 1)";
+  const [books] = await db.execute(
+    `SELECT b.book_id, ${authorIdExpression} AS author_id, b.title,
+            ${authorExpression} AS author, b.description,
+            c.category_name AS category, b.category_id, b.price,
+            b.is_stock, b.image, b.gallery_images, b.quantity, b.love_count
+     FROM books b
+     ${authorsJoin}
+     LEFT JOIN categories c ON c.category_id = b.category_id
+     ORDER BY b.book_id DESC`
+  );
+
+  return books.map((book) => ({
+    ...book,
+    book_id: Number(book.book_id),
+    author_id: book.author_id === null ? null : Number(book.author_id),
+    category_id: book.category_id === null ? null : Number(book.category_id),
+    price: String(book.price),
+    is_stock: Number(book.is_stock),
+    quantity: Number(book.quantity),
+    love_count: Number(book.love_count),
+  }));
+}
+
+async function saveAdminBook(body, bookId = null) {
+  const book = validateAdminBook(body);
+  const schema = await getBookAuthorSchema();
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [[author]] = await connection.execute(
+      "SELECT author_id, author_name FROM authors WHERE author_id = ?",
+      [book.authorId]
+    );
+    if (!author) throw httpError(400, "The selected author does not exist.");
+    const [[category]] = await connection.execute(
+      "SELECT category_id, category_name FROM categories WHERE category_id = ? FOR UPDATE",
+      [book.categoryId]
+    );
+    if (!category) throw httpError(400, "The selected category does not exist.");
+
+    if (bookId !== null) {
+      const [existingBooks] = await connection.execute(
+        "SELECT book_id FROM books WHERE book_id = ? FOR UPDATE",
+        [bookId]
+      );
+      if (existingBooks.length === 0) throw httpError(404, "Book not found.");
+    }
+
+    const authorValue = schema.authorColumn === "author_id" ? book.authorId : author.author_name;
+    const values = [
+      book.title,
+      authorValue,
+      book.description,
+      category.category_name,
+      book.categoryId,
+      book.price,
+      book.quantity > 0 ? 1 : 0,
+      book.image,
+      JSON.stringify(book.galleryImages),
+      book.quantity,
+    ];
+    let savedBookId = bookId;
+    if (bookId === null) {
+      const [result] = await connection.execute(
+        `INSERT INTO books (
+           title, ${schema.authorColumn}, description, category, category_id, price,
+           is_stock, image, gallery_images, quantity
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        values
+      );
+      savedBookId = Number(result.insertId);
+    } else {
+      await connection.execute(
+        `UPDATE books
+         SET title = ?, ${schema.authorColumn} = ?, description = ?, category = ?,
+             category_id = ?, price = ?, is_stock = ?, image = ?,
+             gallery_images = ?, quantity = ?
+         WHERE book_id = ?`,
+        [...values, bookId]
+      );
+    }
+
+    const [inventoryRows] = await connection.execute(
+      "SELECT book_id FROM inventory WHERE book_id = ?",
+      [savedBookId]
+    );
+    if (inventoryRows.length > 0) {
+      await connection.execute(
+        "UPDATE inventory SET stock_quantity = ? WHERE book_id = ?",
+        [book.quantity, savedBookId]
+      );
+    } else {
+      await connection.execute(
+        "INSERT INTO inventory (book_id, stock_quantity) VALUES (?, ?)",
+        [savedBookId, book.quantity]
+      );
+    }
+
+    await connection.commit();
+    return savedBookId;
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
+async function updateAdminInventory(bookId, body) {
+  if (!Number.isSafeInteger(bookId) || bookId < 1) {
+    throw httpError(400, "Book ID must be a positive integer.");
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw httpError(400, "Provide a valid stock quantity.");
+  }
+
+  const quantity = Number(body.quantity);
+  if (!Number.isSafeInteger(quantity) || quantity < 0 || quantity > 2147483647) {
+    throw httpError(400, "Stock quantity must be a non-negative whole number.");
+  }
+
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [[book]] = await connection.execute(
+      "SELECT book_id FROM books WHERE book_id = ? FOR UPDATE",
+      [bookId]
+    );
+    if (!book) throw httpError(404, "Book not found.");
+
+    const [[inventory]] = await connection.execute(
+      "SELECT book_id FROM inventory WHERE book_id = ? FOR UPDATE",
+      [bookId]
+    );
+    await connection.execute(
+      "UPDATE books SET quantity = ?, is_stock = ? WHERE book_id = ?",
+      [quantity, quantity > 0 ? 1 : 0, bookId]
+    );
+    if (inventory) {
+      await connection.execute(
+        "UPDATE inventory SET stock_quantity = ? WHERE book_id = ?",
+        [quantity, bookId]
+      );
+    } else {
+      await connection.execute(
+        "INSERT INTO inventory (book_id, stock_quantity) VALUES (?, ?)",
+        [bookId, quantity]
+      );
+    }
+
+    await connection.commit();
+    return { bookId, quantity };
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
+function validateAdminAuthor(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw httpError(400, "Provide valid author details.");
+  }
+
+  const authorName = typeof body.authorName === "string" ? body.authorName.trim() : "";
+  const biography = typeof body.biography === "string" ? body.biography.trim() : "";
+  const imageUrl = typeof body.imageUrl === "string" ? body.imageUrl.trim() : "";
+  if (!authorName || authorName.length > 150) {
+    throw httpError(400, "Author name is required and must be at most 150 characters.");
+  }
+  if (biography.length > 65535) {
+    throw httpError(400, "Author biography is too long.");
+  }
+  if (imageUrl.length > 500) {
+    throw httpError(400, "Author image URL must be at most 500 characters.");
+  }
+
+  return { authorName, biography, imageUrl };
+}
+
+async function saveAdminAuthor(body, authorId = null) {
+  const author = validateAdminAuthor(body);
+  const schema = await getBookAuthorSchema();
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    let existingAuthor = null;
+    if (authorId !== null) {
+      const [[row]] = await connection.execute(
+        "SELECT author_id, author_name FROM authors WHERE author_id = ? FOR UPDATE",
+        [authorId]
+      );
+      if (!row) throw httpError(404, "Author not found.");
+      existingAuthor = row;
+    }
+
+    let savedAuthorId = authorId;
+    if (authorId === null) {
+      const [result] = await connection.execute(
+        "INSERT INTO authors (author_name, biography, image_url) VALUES (?, ?, ?)",
+        [author.authorName, author.biography, author.imageUrl]
+      );
+      savedAuthorId = Number(result.insertId);
+    } else {
+      if (schema.authorColumn === "author") {
+        const [sameNameAuthors] = await connection.execute(
+          "SELECT author_id FROM authors WHERE author_name = ? FOR UPDATE",
+          [existingAuthor.author_name]
+        );
+        if (sameNameAuthors.length > 1) {
+          throw httpError(409, "This author cannot be edited while duplicate author names exist.");
+        }
+        await connection.execute(
+          "UPDATE books SET author = ? WHERE author = ?",
+          [author.authorName, existingAuthor.author_name]
+        );
+      }
+      await connection.execute(
+        "UPDATE authors SET author_name = ?, biography = ?, image_url = ? WHERE author_id = ?",
+        [author.authorName, author.biography, author.imageUrl, authorId]
+      );
+    }
+
+    await connection.commit();
+    return savedAuthorId;
+  } catch (error) {
+    await connection.rollback();
+    if (error.code === "ER_DUP_ENTRY") {
+      throw httpError(409, "An author with this name already exists.");
+    }
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
+async function deleteAdminAuthor(authorId) {
+  if (!Number.isSafeInteger(authorId) || authorId < 1) {
+    throw httpError(400, "Author ID must be a positive integer.");
+  }
+
+  const schema = await getBookAuthorSchema();
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [[author]] = await connection.execute(
+      "SELECT author_id, author_name FROM authors WHERE author_id = ? FOR UPDATE",
+      [authorId]
+    );
+    if (!author) throw httpError(404, "Author not found.");
+
+    if (schema.authorColumn === "author") {
+      const [sameNameAuthors] = await connection.execute(
+        "SELECT author_id FROM authors WHERE author_name = ? FOR UPDATE",
+        [author.author_name]
+      );
+      if (sameNameAuthors.length > 1) {
+        throw httpError(409, "This author cannot be deleted while duplicate author names exist.");
+      }
+    }
+
+    const authorValue = schema.authorColumn === "author_id" ? authorId : author.author_name;
+    const [books] = await connection.execute(
+      `SELECT book_id FROM books WHERE ${schema.authorColumn} = ? ORDER BY book_id ASC FOR UPDATE`,
+      [authorValue]
+    );
+    const deletedBookIds = books.map((book) => Number(book.book_id));
+    let deletedOrderItemCount = 0;
+    if (deletedBookIds.length > 0) {
+      const placeholders = deletedBookIds.map(() => "?").join(", ");
+      const [deletedItems] = await connection.execute(
+        `DELETE FROM order_items WHERE book_id IN (${placeholders})`,
+        deletedBookIds
+      );
+      deletedOrderItemCount = Number(deletedItems.affectedRows);
+      await connection.execute(
+        `DELETE FROM inventory WHERE book_id IN (${placeholders})`,
+        deletedBookIds
+      );
+      await connection.execute(
+        `DELETE FROM books WHERE book_id IN (${placeholders})`,
+        deletedBookIds
+      );
+    }
+    await connection.execute("DELETE FROM authors WHERE author_id = ?", [authorId]);
+    await connection.commit();
+    return { authorId, deletedBookIds, deletedOrderItemCount };
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
+function validateAdminCategory(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw httpError(400, "Provide valid category details.");
+  }
+
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  if (!name || name.length > 100) {
+    throw httpError(400, "Category name is required and must be at most 100 characters.");
+  }
+  return name;
+}
+
+async function getCategories() {
+  const [categories] = await db.execute(
+    `SELECT c.category_id AS categoryId, c.category_name AS name,
+            COUNT(b.book_id) AS bookCount
+     FROM categories c
+     LEFT JOIN books b ON b.category_id = c.category_id
+     GROUP BY c.category_id, c.category_name
+     ORDER BY c.category_name ASC`
+  );
+  return categories.map((category) => ({
+    ...category,
+    categoryId: Number(category.categoryId),
+    bookCount: Number(category.bookCount),
+  }));
+}
+
+async function saveAdminCategory(body, categoryId = null) {
+  const name = validateAdminCategory(body);
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    if (categoryId !== null) {
+      const [[existing]] = await connection.execute(
+        "SELECT category_id FROM categories WHERE category_id = ? FOR UPDATE",
+        [categoryId]
+      );
+      if (!existing) throw httpError(404, "Category not found.");
+      await connection.execute(
+        "UPDATE categories SET category_name = ? WHERE category_id = ?",
+        [name, categoryId]
+      );
+      await connection.execute(
+        "UPDATE books SET category = ? WHERE category_id = ?",
+        [name, categoryId]
+      );
+      await connection.commit();
+      return categoryId;
+    }
+
+    const [result] = await connection.execute(
+      "INSERT INTO categories (category_name) VALUES (?)",
+      [name]
+    );
+    await connection.commit();
+    return Number(result.insertId);
+  } catch (error) {
+    await connection.rollback();
+    if (error.code === "ER_DUP_ENTRY") {
+      throw httpError(409, "A category with this name already exists.");
+    }
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
+async function deleteAdminCategory(categoryId) {
+  if (!Number.isSafeInteger(categoryId) || categoryId < 1) {
+    throw httpError(400, "Category ID must be a positive integer.");
+  }
+
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [[category]] = await connection.execute(
+      "SELECT category_id FROM categories WHERE category_id = ? FOR UPDATE",
+      [categoryId]
+    );
+    if (!category) throw httpError(404, "Category not found.");
+
+    const [[usage]] = await connection.execute(
+      "SELECT COUNT(*) AS bookCount FROM books WHERE category_id = ?",
+      [categoryId]
+    );
+    if (Number(usage.bookCount) > 0) {
+      throw httpError(409, "Reassign all books in this category before deleting it.");
+    }
+
+    await connection.execute("DELETE FROM categories WHERE category_id = ?", [categoryId]);
+    await connection.commit();
+    return { categoryId };
+  } catch (error) {
+    await connection.rollback();
+    if (error.code === "ER_ROW_IS_REFERENCED_2" || error.errno === 1451) {
+      throw httpError(409, "Reassign all books in this category before deleting it.");
+    }
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
+async function getAdminOrders() {
+  const [rows] = await db.execute(
+    `SELECT o.order_id AS orderId, o.order_date AS orderDate, o.status,
+            o.total_amount AS totalAmount, c.first_name AS firstName,
+            c.last_name AS lastName, c.email AS customerEmail,
+            COALESCE(o.delivery_phone, c.phone) AS phone,
+            COALESCE(o.delivery_name, CONCAT_WS(' ', c.first_name, c.last_name)) AS deliveryName,
+            o.delivery_address AS deliveryAddress, o.delivery_city AS deliveryCity,
+            o.delivery_postal_code AS deliveryPostalCode,
+            p.payment_method AS paymentMethod, p.payment_status AS paymentStatus,
+            p.payment_date AS paymentDate, oi.book_id AS bookId,
+            oi.price AS unitPrice, oi.quantity, b.title, b.image
+     FROM orders o
+     INNER JOIN customers c ON c.customer_id = o.customer_id
+     LEFT JOIN payments p ON p.order_id = o.order_id
+     LEFT JOIN order_items oi ON oi.order_id = o.order_id
+     LEFT JOIN books b ON b.book_id = oi.book_id
+     ORDER BY o.order_id DESC, oi.item_id ASC`
+  );
+  const ordersById = new Map();
+
+  for (const row of rows) {
+    const orderId = Number(row.orderId);
+    let order = ordersById.get(orderId);
+    if (!order) {
+      order = {
+        orderId,
+        orderDate: row.orderDate,
+        status: row.status,
+        totalAmount: String(row.totalAmount),
+        firstName: row.firstName,
+        lastName: row.lastName,
+        customerEmail: row.customerEmail,
+        phone: row.phone || "",
+        deliveryName: row.deliveryName || "",
+        deliveryAddress: row.deliveryAddress || "",
+        deliveryCity: row.deliveryCity || "",
+        deliveryPostalCode: row.deliveryPostalCode || "",
+        paymentMethod: row.paymentMethod || "",
+        paymentStatus: row.paymentStatus || "Pending",
+        paymentDate: row.paymentDate,
+        items: [],
+      };
+      ordersById.set(orderId, order);
+    }
+
+    if (row.bookId !== null) {
+      order.items.push({
+        bookId: Number(row.bookId),
+        title: row.title || "Book no longer available",
+        image: row.image || "",
+        unitPrice: String(row.unitPrice),
+        quantity: Number(row.quantity),
+      });
+    }
+  }
+
+  return Array.from(ordersById.values());
+}
+
+async function getAdminCustomers() {
+  const [customers] = await db.execute(
+    `SELECT c.customer_id AS customerId, c.first_name AS firstName,
+            c.last_name AS lastName, c.email, c.phone, c.address,
+            c.created_at AS createdAt,
+            (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.customer_id) AS orderCount
+     FROM customers c
+     ORDER BY c.customer_id DESC`
+  );
+
+  return customers.map((customer) => ({
+    customerId: Number(customer.customerId),
+    name: [customer.firstName, customer.lastName].filter(Boolean).join(" "),
+    email: customer.email,
+    phone: customer.phone || "",
+    address: customer.address || "",
+    createdAt: customer.createdAt,
+    orderCount: Number(customer.orderCount),
+  }));
+}
+
+async function restoreOrderStock(connection, orderId) {
+  const [items] = await connection.execute(
+    `SELECT oi.book_id AS bookId, oi.quantity AS orderedQuantity,
+            b.quantity AS bookQuantity, i.stock_quantity AS inventoryQuantity
+     FROM order_items oi
+     INNER JOIN books b ON b.book_id = oi.book_id
+     LEFT JOIN inventory i ON i.book_id = b.book_id
+     WHERE oi.order_id = ?
+     ORDER BY oi.book_id ASC
+     FOR UPDATE`,
+    [orderId]
+  );
+
+  for (const item of items) {
+    const bookQuantity = Number(item.bookQuantity);
+    const inventoryQuantity = item.inventoryQuantity === null
+      ? bookQuantity
+      : Number(item.inventoryQuantity);
+    const orderedQuantity = Number(item.orderedQuantity);
+    if (
+      !Number.isSafeInteger(bookQuantity)
+      || bookQuantity < 0
+      || !Number.isSafeInteger(inventoryQuantity)
+      || inventoryQuantity < 0
+      || !Number.isSafeInteger(orderedQuantity)
+      || orderedQuantity < 1
+    ) {
+      throw new Error(`Order ${orderId} contains invalid stock quantities.`);
+    }
+
+    const restoredQuantity = Math.min(bookQuantity, inventoryQuantity) + orderedQuantity;
+    if (restoredQuantity > 2147483647) {
+      throw httpError(409, "Restoring this order would exceed the supported stock quantity.");
+    }
+
+    await connection.execute(
+      "UPDATE books SET quantity = ?, is_stock = 1 WHERE book_id = ?",
+      [restoredQuantity, item.bookId]
+    );
+    if (item.inventoryQuantity === null) {
+      await connection.execute(
+        "INSERT INTO inventory (book_id, stock_quantity) VALUES (?, ?)",
+        [item.bookId, restoredQuantity]
+      );
+    } else {
+      await connection.execute(
+        "UPDATE inventory SET stock_quantity = ? WHERE book_id = ?",
+        [restoredQuantity, item.bookId]
+      );
+    }
+  }
+}
+
+async function updateAdminOrder(orderId, body) {
+  if (!Number.isSafeInteger(orderId) || orderId < 1) {
+    throw httpError(400, "Order ID must be a positive integer.");
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw httpError(400, "Provide valid order updates.");
+  }
+  const orderStatuses = new Set(["Pending", "Processing", "Delivered", "Cancelled"]);
+  const paymentStatuses = new Set(["Pending", "Paid", "Refunded"]);
+  const updateOrderStatus = Object.prototype.hasOwnProperty.call(body, "status");
+  const updatePaymentStatus = Object.prototype.hasOwnProperty.call(body, "paymentStatus");
+  if (!updateOrderStatus && !updatePaymentStatus) {
+    throw httpError(400, "Provide an order status or payment status to update.");
+  }
+  if (updateOrderStatus && !orderStatuses.has(body.status)) {
+    throw httpError(400, "Choose a valid order status.");
+  }
+  if (updatePaymentStatus && !paymentStatuses.has(body.paymentStatus)) {
+    throw httpError(400, "Choose a valid payment status.");
+  }
+
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [orders] = await connection.execute(
+      "SELECT order_id, status FROM orders WHERE order_id = ? FOR UPDATE",
+      [orderId]
+    );
+    if (orders.length === 0) throw httpError(404, "Order not found.");
+
+    if (updateOrderStatus) {
+      const currentStatus = orders[0].status;
+      if (currentStatus === "Cancelled" && body.status !== "Cancelled") {
+        throw httpError(409, "Cancelled orders cannot be reopened.");
+      }
+      if (currentStatus === "Delivered" && body.status === "Cancelled") {
+        throw httpError(409, "Delivered orders cannot be cancelled.");
+      }
+      if (body.status === "Cancelled" && currentStatus !== "Cancelled") {
+        await restoreOrderStock(connection, orderId);
+      }
+      await connection.execute("UPDATE orders SET status = ? WHERE order_id = ?", [
+        body.status,
+        orderId,
+      ]);
+    }
+    if (updatePaymentStatus) {
+      const [payments] = await connection.execute(
+        "SELECT payment_id FROM payments WHERE order_id = ?",
+        [orderId]
+      );
+      if (payments.length === 0) throw httpError(409, "This order has no payment record.");
+      await connection.execute(
+        `UPDATE payments
+         SET payment_status = ?,
+             payment_date = CASE
+               WHEN ? = 'Paid' THEN COALESCE(payment_date, CURRENT_TIMESTAMP)
+               WHEN ? = 'Pending' THEN NULL
+               ELSE payment_date
+             END
+         WHERE order_id = ?`,
+        [body.paymentStatus, body.paymentStatus, body.paymentStatus, orderId]
+      );
+    }
+
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
   }
 }
 
@@ -233,10 +930,11 @@ app.get("/api/books", async (req, res, next) => {
     const { authorExpression, authorsJoin } = await getBookAuthorSchema();
     const [books] = await db.execute(
       `SELECT b.book_id, b.title, ${authorExpression} AS author, b.description,
-              b.category, b.price, b.is_stock, b.image, b.gallery_images,
+              c.category_name AS category, b.price, b.is_stock, b.image, b.gallery_images,
               b.quantity, b.love_count
        FROM books b
        ${authorsJoin}
+       LEFT JOIN categories c ON c.category_id = b.category_id
        ORDER BY b.book_id DESC`
     );
     return res.json(books.map((book) => ({
@@ -266,10 +964,11 @@ app.get("/api/books/:id", async (req, res, next) => {
     const { authorExpression, authorsJoin } = await getBookAuthorSchema();
     const [books] = await db.execute(
       `SELECT b.book_id, b.title, ${authorExpression} AS author, b.description,
-              b.category, b.price, b.is_stock, b.image, b.gallery_images,
+              c.category_name AS category, b.price, b.is_stock, b.image, b.gallery_images,
               b.quantity, b.love_count
        FROM books b
        ${authorsJoin}
+       LEFT JOIN categories c ON c.category_id = b.category_id
        WHERE b.book_id = ?`,
       [bookId]
     );
@@ -279,6 +978,14 @@ app.get("/api/books/:id", async (req, res, next) => {
     }
 
     return res.json({ ...books[0], love_count: Number(books[0].love_count) });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get("/api/categories", async (req, res, next) => {
+  try {
+    return res.json(await getCategories());
   } catch (error) {
     return next(error);
   }
@@ -318,8 +1025,7 @@ app.get("/api/stats", async (req, res, next) => {
       `SELECT
          (SELECT COUNT(*) FROM books) AS bookCount,
          (SELECT COUNT(*) FROM authors) AS authorCount,
-         (SELECT COUNT(DISTINCT category) FROM books
-          WHERE category IS NOT NULL AND TRIM(category) <> '') AS categoryCount,
+         (SELECT COUNT(*) FROM categories) AS categoryCount,
          (SELECT COUNT(*) FROM customers) AS customerCount`
     );
     const stats = {
@@ -334,6 +1040,184 @@ app.get("/api/stats", async (req, res, next) => {
     }
 
     return res.json(stats);
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get("/api/admin/access", requireFirebaseUser("Sign in to check admin access."), (req, res) => {
+  res.set("Cache-Control", "no-store");
+  return res.json({ isAdmin: isAdminUser(req.user) });
+});
+
+app.get("/api/admin/books", requireAdminUser, async (req, res, next) => {
+  try {
+    return res.json({ books: await getAdminBooks() });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get("/api/admin/categories", requireAdminUser, async (req, res, next) => {
+  try {
+    return res.json({ categories: await getCategories() });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post("/api/admin/categories", requireAdminUser, async (req, res, next) => {
+  try {
+    const categoryId = await saveAdminCategory(req.body);
+    return res.status(201).json({ categoryId });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.patch("/api/admin/categories/:id", requireAdminUser, async (req, res, next) => {
+  const categoryId = Number(req.params.id);
+  if (!Number.isSafeInteger(categoryId) || categoryId < 1) {
+    return res.status(400).json({ error: "Category ID must be a positive integer." });
+  }
+
+  try {
+    await saveAdminCategory(req.body, categoryId);
+    return res.json({ categoryId });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.delete("/api/admin/categories/:id", requireAdminUser, async (req, res, next) => {
+  try {
+    return res.json(await deleteAdminCategory(Number(req.params.id)));
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.post("/api/admin/books", requireAdminUser, async (req, res, next) => {
+  try {
+    const bookId = await saveAdminBook(req.body);
+    return res.status(201).json({ bookId });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.patch("/api/admin/books/:id", requireAdminUser, async (req, res, next) => {
+  const bookId = Number(req.params.id);
+  if (!Number.isSafeInteger(bookId) || bookId < 1) {
+    return res.status(400).json({ error: "Book ID must be a positive integer." });
+  }
+
+  try {
+    await saveAdminBook(req.body, bookId);
+    return res.json({ bookId });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.patch("/api/admin/inventory/:id", requireAdminUser, async (req, res, next) => {
+  const bookId = Number(req.params.id);
+  try {
+    return res.json(await updateAdminInventory(bookId, req.body));
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.delete("/api/admin/books/:id", requireAdminUser, async (req, res, next) => {
+  const bookId = Number(req.params.id);
+  if (!Number.isSafeInteger(bookId) || bookId < 1) {
+    return res.status(400).json({ error: "Book ID must be a positive integer." });
+  }
+
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [books] = await connection.execute(
+      "SELECT book_id FROM books WHERE book_id = ? FOR UPDATE",
+      [bookId]
+    );
+    if (books.length === 0) throw httpError(404, "Book not found.");
+
+    const [[orderItems]] = await connection.execute(
+      "SELECT COUNT(*) AS itemCount FROM order_items WHERE book_id = ?",
+      [bookId]
+    );
+    if (Number(orderItems.itemCount) > 0) {
+      throw httpError(409, "Books in order history cannot be deleted.");
+    }
+
+    await connection.execute("DELETE FROM inventory WHERE book_id = ?", [bookId]);
+    await connection.execute("DELETE FROM books WHERE book_id = ?", [bookId]);
+    await connection.commit();
+    return res.json({ bookId });
+  } catch (error) {
+    await connection.rollback();
+    if (error.code === "ER_ROW_IS_REFERENCED_2" || error.errno === 1451) {
+      return next(httpError(409, "Books referenced by existing records cannot be deleted."));
+    }
+    return next(error);
+  } finally {
+    connection.release();
+  }
+});
+
+app.post("/api/admin/authors", requireAdminUser, async (req, res, next) => {
+  try {
+    const authorId = await saveAdminAuthor(req.body);
+    return res.status(201).json({ authorId });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.patch("/api/admin/authors/:id", requireAdminUser, async (req, res, next) => {
+  const authorId = Number(req.params.id);
+  if (!Number.isSafeInteger(authorId) || authorId < 1) {
+    return res.status(400).json({ error: "Author ID must be a positive integer." });
+  }
+
+  try {
+    await saveAdminAuthor(req.body, authorId);
+    return res.json({ authorId });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.delete("/api/admin/authors/:id", requireAdminUser, async (req, res, next) => {
+  try {
+    return res.json(await deleteAdminAuthor(Number(req.params.id)));
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get("/api/admin/orders", requireAdminUser, async (req, res, next) => {
+  try {
+    return res.json({ orders: await getAdminOrders() });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get("/api/admin/customers", requireAdminUser, async (req, res, next) => {
+  try {
+    return res.json({ customers: await getAdminCustomers() });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.patch("/api/admin/orders/:id", requireAdminUser, async (req, res, next) => {
+  try {
+    await updateAdminOrder(Number(req.params.id), req.body);
+    return res.json({ orderId: Number(req.params.id) });
   } catch (error) {
     return next(error);
   }
