@@ -38,11 +38,16 @@ async function getBookAuthorSchema() {
   const [columns] = await db.execute("SHOW COLUMNS FROM books");
   const columnNames = new Set(columns.map((column) => column.Field));
   if (columnNames.has("author")) {
-    bookAuthorSchema = { authorExpression: "b.author", authorsJoin: "" };
+    bookAuthorSchema = {
+      authorExpression: "b.author",
+      authorsJoin: "",
+      authorBookMatch: "LOWER(TRIM(b.author)) = LOWER(TRIM(a.author_name))",
+    };
   } else if (columnNames.has("author_id")) {
     bookAuthorSchema = {
       authorExpression: "a.author_name",
       authorsJoin: "LEFT JOIN authors a ON a.author_id = b.author_id",
+      authorBookMatch: "b.author_id = a.author_id",
     };
   } else {
     throw new Error("The books table must have an author or author_id column.");
@@ -213,6 +218,22 @@ app.get("/api/books/:id", async (req, res, next) => {
     }
 
     return res.json(books[0]);
+  } catch (error) {
+    return next(error);
+  }
+});
+
+app.get("/api/authors", async (req, res, next) => {
+  try {
+    const { authorBookMatch } = await getBookAuthorSchema();
+    const [authors] = await db.execute(
+      `SELECT author_id AS authorId, author_name AS authorName,
+              biography, image_url AS imageUrl,
+              (SELECT COUNT(*) FROM books b WHERE ${authorBookMatch}) AS bookCount
+       FROM authors a
+       ORDER BY a.author_name ASC`
+    );
+    return res.json(authors);
   } catch (error) {
     return next(error);
   }

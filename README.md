@@ -7,10 +7,11 @@
 3. For a fresh database, apply `migrations/001_orders.sql`.
 4. If you already ran the earlier version of migration 001 that added
    `firebase_uid`, apply `migrations/002_use_customer_id.sql` once.
-5. Set the MySQL credentials in `.env` if they differ from the defaults.
-6. Configure Firebase Admin credentials as described below.
-7. From this folder, run `npm install` once, then `npm run dev` (or `npm start`).
-8. The API listens on `http://localhost:5000` by default.
+5. Apply `migrations/003_author_images.sql` to add optional author image URLs.
+6. Set the MySQL credentials in `.env` if they differ from the defaults.
+7. Configure Firebase Admin credentials as described below.
+8. From this folder, run `npm install` once, then `npm run dev` (or `npm start`).
+9. The API listens on `http://localhost:5000` by default.
 
 The client uses `http://localhost:5000/api` by default. To change it, set
 `VITE_API_URL` in the client's environment and restart the Vite dev server.
@@ -32,6 +33,7 @@ the client `.env` or use a `VITE_` prefix for credentials.
 
 - `GET /api/books` returns all books ordered by newest ID.
 - `GET /api/books/:id` returns one book, or a 404 response if it does not exist.
+- `GET /api/authors` returns author names, biographies, and optional image URLs.
 - `GET /api/orders` requires a verified Firebase ID token and returns the signed-in
   customer's order history and purchased books.
 
