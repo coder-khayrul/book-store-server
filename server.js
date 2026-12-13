@@ -3,9 +3,27 @@ const express = require("express");
 const cors = require("cors");
 require("dotenv").config();
 const db = require("./db");
+const { applicationDefault, getApps, initializeApp } = require("firebase-admin/app");
+const { getAuth } = require("firebase-admin/auth");
 
 const app = express();
 let bookAuthorSchema;
+
+const firebaseProjectId = process.env.FIREBASE_PROJECT_ID
+  || process.env.GCLOUD_PROJECT
+  || process.env.GOOGLE_CLOUD_PROJECT;
+
+if (!firebaseProjectId) {
+  throw new Error("Set FIREBASE_PROJECT_ID in the server environment to your Firebase project ID.");
+}
+
+if (getApps().length === 0) {
+  initializeApp({
+    credential: applicationDefault(),
+    projectId: firebaseProjectId,
+  });
+}
+const firebaseAuth = getAuth();
 
 app.use(cors());
 app.use(express.json());
@@ -33,13 +51,135 @@ async function getBookAuthorSchema() {
   return bookAuthorSchema;
 }
 
+function httpError(status, message) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+
+async function requireFirebaseUser(req, res, next) {
+  const authorization = req.get("authorization") || "";
+  const [scheme, token] = authorization.split(" ");
+  if (scheme !== "Bearer" || !token) {
+    return res.status(401).json({ error: "Sign in before placing an order." });
+  }
+
+  try {
+    req.user = await firebaseAuth.verifyIdToken(token);
+    return next();
+  } catch (error) {
+    if (typeof error.code === "string" && error.code.startsWith("auth/")) {
+      return res.status(401).json({ error: "Your session is invalid or expired. Please sign in again." });
+    }
+    return next(error);
+  }
+}
+
+function validateOrderRequest(body) {
+  if (!body || !Array.isArray(body.items) || body.items.length === 0 || body.items.length > 100) {
+    throw httpError(400, "Add at least one book to your cart before placing an order.");
+  }
+  if (body.paymentMethod !== "cash_on_delivery") {
+    throw httpError(400, "Cash on delivery is the only available payment method.");
+  }
+
+  const bookIds = new Set();
+  const items = body.items.map((item) => {
+    if (
+      !item
+      || !Number.isSafeInteger(item.bookId)
+      || item.bookId < 1
+      || !Number.isSafeInteger(item.quantity)
+      || item.quantity < 1
+      || bookIds.has(item.bookId)
+    ) {
+      throw httpError(400, "The cart contains an invalid book or quantity.");
+    }
+    bookIds.add(item.bookId);
+    return { bookId: item.bookId, quantity: item.quantity };
+  });
+
+  const input = body.shippingAddress;
+  const fields = {
+    customerName: { value: input?.fullName, maxLength: 120, minLength: 2 },
+    customerPhone: { value: input?.phone, maxLength: 40, minLength: 6 },
+    deliveryAddress: { value: input?.address, maxLength: 500, minLength: 5 },
+    deliveryCity: { value: input?.city, maxLength: 120, minLength: 2 },
+    deliveryPostalCode: { value: input?.postalCode, maxLength: 20, minLength: 3 },
+  };
+  const shippingAddress = {};
+
+  for (const [field, { value, maxLength, minLength }] of Object.entries(fields)) {
+    if (typeof value !== "string") {
+      throw httpError(400, "Complete all delivery address fields.");
+    }
+    const trimmedValue = value.trim();
+    if (trimmedValue.length < minLength || trimmedValue.length > maxLength) {
+      throw httpError(400, "One or more delivery address fields have an invalid length.");
+    }
+    shippingAddress[field] = trimmedValue;
+  }
+
+  return { items, shippingAddress };
+}
+
+async function getOrCreateCustomer(connection, user, shippingAddress) {
+  const email = typeof user.email === "string" ? user.email.trim() : "";
+  if (!email || email.length > 254) {
+    throw httpError(400, "A valid email address is required to place an order.");
+  }
+  if (user.email_verified !== true) {
+    throw httpError(403, "Verify your email address before placing an order.");
+  }
+
+  const [firstName, ...lastNameParts] = shippingAddress.customerName.split(/\s+/);
+  const customerFields = [
+    firstName,
+    lastNameParts.join(" "),
+    shippingAddress.customerPhone,
+    shippingAddress.deliveryAddress,
+  ];
+
+  const [emailCustomers] = await connection.execute(
+    "SELECT customer_id FROM customers WHERE email = ? FOR UPDATE",
+    [email]
+  );
+  if (emailCustomers.length > 0) {
+    const customer = emailCustomers[0];
+    await connection.execute(
+      `UPDATE customers SET first_name = ?, last_name = ?, phone = ?, address = ?
+       WHERE customer_id = ?`,
+      [...customerFields, customer.customer_id]
+    );
+    return customer.customer_id;
+  }
+
+  const [customerResult] = await connection.execute(
+    `INSERT INTO customers (
+       first_name, last_name, email, password, phone, address
+     ) VALUES (?, ?, ?, NULL, ?, ?)`,
+    [
+      firstName,
+      lastNameParts.join(" "),
+      email,
+      shippingAddress.customerPhone,
+      shippingAddress.deliveryAddress,
+    ]
+  );
+  return customerResult.insertId;
+}
+
+function centsToAmount(cents) {
+  return (cents / 100).toFixed(2);
+}
+
 app.get("/api/books", async (req, res, next) => {
   try {
     const { authorExpression, authorsJoin } = await getBookAuthorSchema();
     const [books] = await db.execute(
       `SELECT b.book_id, b.title, ${authorExpression} AS author, b.description,
               b.category, b.price, b.is_stock, b.image, b.gallery_images,
-              b.cover_image, b.quantity
+              b.quantity
        FROM books b
        ${authorsJoin}
        ORDER BY b.book_id DESC`
@@ -61,7 +201,7 @@ app.get("/api/books/:id", async (req, res, next) => {
     const [books] = await db.execute(
       `SELECT b.book_id, b.title, ${authorExpression} AS author, b.description,
               b.category, b.price, b.is_stock, b.image, b.gallery_images,
-              b.cover_image, b.quantity
+              b.quantity
        FROM books b
        ${authorsJoin}
        WHERE b.book_id = ?`,
@@ -78,6 +218,157 @@ app.get("/api/books/:id", async (req, res, next) => {
   }
 });
 
+app.post("/api/orders", requireFirebaseUser, async (req, res, next) => {
+  let connection;
+  try {
+    const { items, shippingAddress } = validateOrderRequest(req.body);
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+    const customerId = await getOrCreateCustomer(connection, req.user, shippingAddress);
+
+    const placeholders = items.map(() => "?").join(", ");
+    const [books] = await connection.execute(
+      `SELECT b.book_id, b.title, b.price, b.is_stock, b.quantity,
+              i.stock_quantity
+       FROM books b
+       LEFT JOIN inventory i ON i.book_id = b.book_id
+       WHERE b.book_id IN (${placeholders})
+       FOR UPDATE`,
+      items.map((item) => item.bookId)
+    );
+    if (books.length !== items.length) {
+      throw httpError(409, "One or more books in your cart are no longer available.");
+    }
+
+    const booksById = new Map(books.map((book) => [Number(book.book_id), book]));
+    let totalCents = 0;
+    const orderItems = items.map(({ bookId, quantity }) => {
+      const book = booksById.get(bookId);
+      const bookQuantity = Number(book.quantity);
+      const inventoryQuantity = book.stock_quantity === null
+        ? bookQuantity
+        : Number(book.stock_quantity);
+      const availableQuantity = Math.min(bookQuantity, inventoryQuantity);
+      const unitPriceCents = Math.round(Number(book.price) * 100);
+
+      if (
+        !Number.isSafeInteger(bookQuantity)
+        || bookQuantity < 0
+        || !Number.isSafeInteger(inventoryQuantity)
+        || inventoryQuantity < 0
+      ) {
+        throw new Error(`Book ${bookId} has an invalid stock quantity.`);
+      }
+      if (Number(book.is_stock) !== 1 || availableQuantity < quantity) {
+        throw httpError(
+          409,
+          `${book.title} has only ${Math.max(availableQuantity, 0)} ${availableQuantity === 1 ? "copy" : "copies"} available.`,
+        );
+      }
+      if (!Number.isSafeInteger(unitPriceCents) || unitPriceCents < 0) {
+        throw new Error(`Book ${bookId} has an invalid price.`);
+      }
+
+      const lineTotalCents = unitPriceCents * quantity;
+      totalCents += lineTotalCents;
+      if (!Number.isSafeInteger(totalCents) || totalCents > 9999999999) {
+        throw httpError(400, "The order total is too large.");
+      }
+
+      return {
+        bookId,
+        quantity,
+        unitPrice: centsToAmount(unitPriceCents),
+        remainingQuantity: availableQuantity - quantity,
+      };
+    });
+
+    const {
+      customerName,
+      customerPhone,
+      deliveryAddress,
+      deliveryCity,
+      deliveryPostalCode,
+    } = shippingAddress;
+    const [orderResult] = await connection.execute(
+      `INSERT INTO orders (
+         customer_id, status, total_amount, delivery_name, delivery_phone,
+         delivery_address, delivery_city, delivery_postal_code
+       ) VALUES (?, 'Pending', ?, ?, ?, ?, ?, ?)`,
+      [
+        customerId,
+        centsToAmount(totalCents),
+        customerName,
+        customerPhone,
+        deliveryAddress,
+        deliveryCity,
+        deliveryPostalCode,
+      ]
+    );
+
+    const orderId = orderResult.insertId;
+    const itemPlaceholders = orderItems.map(() => "(?, ?, ?, ?)").join(", ");
+    const itemValues = orderItems.flatMap((item) => [
+      orderId,
+      item.bookId,
+      item.unitPrice,
+      item.quantity,
+    ]);
+    await connection.execute(
+      `INSERT INTO order_items (
+         order_id, book_id, price, quantity
+       ) VALUES ${itemPlaceholders}`,
+      itemValues
+    );
+
+    await connection.execute(
+      `INSERT INTO payments (
+         order_id, payment_method, payment_status, payment_date, amount
+       ) VALUES (?, 'Cash on Delivery', 'Pending', NULL, ?)`,
+      [orderId, centsToAmount(totalCents)]
+    );
+
+    for (const item of orderItems) {
+      const [updateResult] = await connection.execute(
+        `UPDATE books
+         SET quantity = ?, is_stock = ?
+         WHERE book_id = ? AND is_stock = 1`,
+        [
+          item.remainingQuantity,
+          item.remainingQuantity > 0 ? 1 : 0,
+          item.bookId,
+        ]
+      );
+      if (updateResult.affectedRows !== 1) {
+        throw httpError(409, "Stock changed while placing your order. Please review your cart and try again.");
+      }
+      const [inventoryUpdate] = await connection.execute(
+        "UPDATE inventory SET stock_quantity = ? WHERE book_id = ?",
+        [item.remainingQuantity, item.bookId]
+      );
+      if (inventoryUpdate.affectedRows === 0) {
+        await connection.execute(
+          "INSERT INTO inventory (book_id, stock_quantity) VALUES (?, ?)",
+          [item.bookId, item.remainingQuantity]
+        );
+      }
+    }
+
+    await connection.commit();
+    return res.status(201).json({
+      orderId: Number(orderId),
+      totalAmount: centsToAmount(totalCents),
+      paymentMethod: "Cash on Delivery",
+      status: "Pending",
+    });
+  } catch (error) {
+    if (connection) await connection.rollback();
+    return next(error);
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
 app.use((req, res) => {
   res.status(404).json({ error: "Route not found." });
 });
@@ -87,7 +378,12 @@ app.use((error, req, res, next) => {
   if (res.headersSent) {
     return next(error);
   }
-  return res.status(500).json({ error: "The server could not complete the request." });
+  const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 500
+    ? error.status
+    : 500;
+  return res.status(status).json({
+    error: status === 500 ? "The server could not complete the request." : error.message,
+  });
 });
 
 const PORT = process.env.PORT || 5000;
