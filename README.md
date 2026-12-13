@@ -8,10 +8,15 @@
 4. If you already ran the earlier version of migration 001 that added
    `firebase_uid`, apply `migrations/002_use_customer_id.sql` once.
 5. Apply `migrations/003_author_images.sql` to add optional author image URLs.
-6. Set the MySQL credentials in `.env` if they differ from the defaults.
-7. Configure Firebase Admin credentials as described below.
-8. From this folder, run `npm install` once, then `npm run dev` (or `npm start`).
-9. The API listens on `http://localhost:5000` by default.
+6. For a fresh database, apply `migrations/004_book_loves.sql` to add the
+   `books.love_count` counter. Do not apply migrations 005 or 006.
+   If your database already has the old `book_loves` table from the earlier
+   migrations 004/005, apply `migrations/006_book_love_counter.sql` once to
+   preserve those totals and remove that table instead.
+7. Set the MySQL credentials in `.env` if they differ from the defaults.
+8. Configure Firebase Admin credentials as described below.
+9. From this folder, run `npm install` once, then `npm run dev` (or `npm start`).
+10. The API listens on `http://localhost:5000` by default.
 
 The client uses `http://localhost:5000/api` by default. To change it, set
 `VITE_API_URL` in the client's environment and restart the Vite dev server.
@@ -32,6 +37,13 @@ the client `.env` or use a `VITE_` prefix for credentials.
 ## Book endpoints
 
 - `GET /api/books` returns all books ordered by newest ID.
+- `GET /api/books/weekly-featured` returns the four books with the most loves
+  by their `books.love_count`.
+- Authenticated `POST` and `DELETE /api/books/:id/love` increment or decrement
+  the counter; both require a Firebase ID token in the `Authorization: Bearer`
+  header.
+  The client tracks liked book IDs in browser storage to prevent duplicate
+  likes in that browser; no customer identity is stored on the server.
 - `GET /api/books/:id` returns one book, or a 404 response if it does not exist.
 - `GET /api/authors` returns author names, biographies, and optional image URLs.
 - `GET /api/stats` returns live book, author, category, and customer counts.

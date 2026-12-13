@@ -56,26 +56,76 @@ async function getBookAuthorSchema() {
   return bookAuthorSchema;
 }
 
+async function getWeeklyFeaturedBooks() {
+  const { authorExpression, authorsJoin } = await getBookAuthorSchema();
+  const [books] = await db.execute(
+    `SELECT b.book_id, b.title, ${authorExpression} AS author, b.description,
+            b.category, b.price, b.is_stock, b.image, b.gallery_images,
+            b.quantity, b.love_count
+     FROM books b
+     ${authorsJoin}
+     ORDER BY b.love_count DESC, b.book_id DESC
+     LIMIT 4`
+  );
+
+  return books.map((book) => ({
+    ...book,
+    love_count: Number(book.love_count),
+  }));
+}
+
 function httpError(status, message) {
   const error = new Error(message);
   error.status = status;
   return error;
 }
 
-async function requireFirebaseUser(req, res, next) {
-  const authorization = req.get("authorization") || "";
-  const [scheme, token] = authorization.split(" ");
-  if (scheme !== "Bearer" || !token) {
-    return res.status(401).json({ error: "Sign in before placing an order." });
+function requireFirebaseUser(message = "Sign in before placing an order.") {
+  return async (req, res, next) => {
+    const authorization = req.get("authorization") || "";
+    const [scheme, token] = authorization.split(" ");
+    if (scheme !== "Bearer" || !token) {
+      return res.status(401).json({ error: message });
+    }
+
+    try {
+      req.user = await firebaseAuth.verifyIdToken(token);
+      return next();
+    } catch (error) {
+      if (typeof error.code === "string" && error.code.startsWith("auth/")) {
+        return res.status(401).json({ error: "Your session is invalid or expired. Please sign in again." });
+      }
+      return next(error);
+    }
+  };
+}
+
+async function setBookLove(req, res, next, liked) {
+  const bookId = Number(req.params.id);
+  if (!Number.isSafeInteger(bookId) || bookId < 1) {
+    return res.status(400).json({ error: "Book ID must be a positive integer." });
   }
 
   try {
-    req.user = await firebaseAuth.verifyIdToken(token);
-    return next();
-  } catch (error) {
-    if (typeof error.code === "string" && error.code.startsWith("auth/")) {
-      return res.status(401).json({ error: "Your session is invalid or expired. Please sign in again." });
+    const [books] = await db.execute("SELECT book_id FROM books WHERE book_id = ?", [bookId]);
+    if (books.length === 0) {
+      return res.status(404).json({ error: "Book not found." });
     }
+
+    const updateQuery = liked
+      ? "UPDATE books SET love_count = love_count + 1 WHERE book_id = ?"
+      : "UPDATE books SET love_count = CASE WHEN love_count > 0 THEN love_count - 1 ELSE 0 END WHERE book_id = ?";
+    await db.execute(updateQuery, [bookId]);
+    const [[updatedBook]] = await db.execute(
+      "SELECT love_count FROM books WHERE book_id = ?",
+      [bookId]
+    );
+
+    return res.json({
+      loveCount: Number(updatedBook.love_count),
+      books: await getWeeklyFeaturedBooks(),
+    });
+  } catch (error) {
     return next(error);
   }
 }
@@ -184,14 +234,25 @@ app.get("/api/books", async (req, res, next) => {
     const [books] = await db.execute(
       `SELECT b.book_id, b.title, ${authorExpression} AS author, b.description,
               b.category, b.price, b.is_stock, b.image, b.gallery_images,
-              b.quantity
+              b.quantity, b.love_count
        FROM books b
        ${authorsJoin}
        ORDER BY b.book_id DESC`
     );
-    res.json(books);
+    return res.json(books.map((book) => ({
+      ...book,
+      love_count: Number(book.love_count),
+    })));
   } catch (error) {
     next(error);
+  }
+});
+
+app.get("/api/books/weekly-featured", async (req, res, next) => {
+  try {
+    return res.json({ books: await getWeeklyFeaturedBooks() });
+  } catch (error) {
+    return next(error);
   }
 });
 
@@ -206,7 +267,7 @@ app.get("/api/books/:id", async (req, res, next) => {
     const [books] = await db.execute(
       `SELECT b.book_id, b.title, ${authorExpression} AS author, b.description,
               b.category, b.price, b.is_stock, b.image, b.gallery_images,
-              b.quantity
+              b.quantity, b.love_count
        FROM books b
        ${authorsJoin}
        WHERE b.book_id = ?`,
@@ -217,11 +278,23 @@ app.get("/api/books/:id", async (req, res, next) => {
       return res.status(404).json({ error: "Book not found." });
     }
 
-    return res.json(books[0]);
+    return res.json({ ...books[0], love_count: Number(books[0].love_count) });
   } catch (error) {
     return next(error);
   }
 });
+
+app.post(
+  "/api/books/:id/love",
+  requireFirebaseUser("Sign in to love a book."),
+  (req, res, next) => setBookLove(req, res, next, true)
+);
+
+app.delete(
+  "/api/books/:id/love",
+  requireFirebaseUser("Sign in to love a book."),
+  (req, res, next) => setBookLove(req, res, next, false)
+);
 
 app.get("/api/authors", async (req, res, next) => {
   try {
@@ -266,7 +339,7 @@ app.get("/api/stats", async (req, res, next) => {
   }
 });
 
-app.get("/api/orders", requireFirebaseUser, async (req, res, next) => {
+app.get("/api/orders", requireFirebaseUser(), async (req, res, next) => {
   try {
     if (req.user.email_verified !== true || typeof req.user.email !== "string") {
       throw httpError(403, "Verify your email address to view your order history.");
@@ -324,7 +397,7 @@ app.get("/api/orders", requireFirebaseUser, async (req, res, next) => {
   }
 });
 
-app.post("/api/orders", requireFirebaseUser, async (req, res, next) => {
+app.post("/api/orders", requireFirebaseUser(), async (req, res, next) => {
   let connection;
   try {
     const { items, shippingAddress } = validateOrderRequest(req.body);
