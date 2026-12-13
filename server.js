@@ -239,6 +239,33 @@ app.get("/api/authors", async (req, res, next) => {
   }
 });
 
+app.get("/api/stats", async (req, res, next) => {
+  try {
+    const [rows] = await db.execute(
+      `SELECT
+         (SELECT COUNT(*) FROM books) AS bookCount,
+         (SELECT COUNT(*) FROM authors) AS authorCount,
+         (SELECT COUNT(DISTINCT category) FROM books
+          WHERE category IS NOT NULL AND TRIM(category) <> '') AS categoryCount,
+         (SELECT COUNT(*) FROM customers) AS customerCount`
+    );
+    const stats = {
+      bookCount: Number(rows[0].bookCount),
+      authorCount: Number(rows[0].authorCount),
+      categoryCount: Number(rows[0].categoryCount),
+      customerCount: Number(rows[0].customerCount),
+    };
+
+    if (Object.values(stats).some((count) => !Number.isSafeInteger(count) || count < 0)) {
+      throw new Error("The database returned invalid store statistics.");
+    }
+
+    return res.json(stats);
+  } catch (error) {
+    return next(error);
+  }
+});
+
 app.get("/api/orders", requireFirebaseUser, async (req, res, next) => {
   try {
     if (req.user.email_verified !== true || typeof req.user.email !== "string") {
