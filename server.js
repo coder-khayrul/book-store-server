@@ -831,8 +831,8 @@ function validateOrderRequest(body) {
   if (!body || !Array.isArray(body.items) || body.items.length === 0 || body.items.length > 100) {
     throw httpError(400, "Add at least one book to your cart before placing an order.");
   }
-  if (body.paymentMethod !== "cash_on_delivery") {
-    throw httpError(400, "Cash on delivery is the only available payment method.");
+  if (!["cash_on_delivery", "paystation"].includes(body.paymentMethod)) {
+    throw httpError(400, "Choose a valid payment method.");
   }
 
   const bookIds = new Set();
@@ -872,7 +872,7 @@ function validateOrderRequest(body) {
     shippingAddress[field] = trimmedValue;
   }
 
-  return { items, shippingAddress };
+  return { items, shippingAddress, paymentMethod: body.paymentMethod };
 }
 
 async function getOrCreateCustomer(connection, user, shippingAddress) {
@@ -923,6 +923,250 @@ async function getOrCreateCustomer(connection, user, shippingAddress) {
 
 function centsToAmount(cents) {
   return (cents / 100).toFixed(2);
+}
+
+function getPayStationConfig() {
+  const { PAYSTATION_BASE_URL, PAYSTATION_MERCHANT_ID, PAYSTATION_PASSWORD, BACKEND_URL, FRONTEND_URL } = process.env;
+  if (!PAYSTATION_BASE_URL || !PAYSTATION_MERCHANT_ID || !PAYSTATION_PASSWORD || !BACKEND_URL || !FRONTEND_URL) {
+    throw httpError(503, "PayStation is not configured on the server.");
+  }
+
+  let baseUrl;
+  let backendUrl;
+  let frontendUrl;
+  try {
+    baseUrl = new URL(PAYSTATION_BASE_URL);
+    backendUrl = new URL(BACKEND_URL);
+    frontendUrl = new URL(FRONTEND_URL);
+  } catch {
+    throw httpError(503, "PayStation URLs are invalid in the server configuration.");
+  }
+  if (baseUrl.protocol !== "https:"
+    || !["http:", "https:"].includes(backendUrl.protocol)
+    || !["http:", "https:"].includes(frontendUrl.protocol)) {
+    throw httpError(503, "PayStation must use HTTPS; backend and frontend URLs must use HTTP or HTTPS.");
+  }
+
+  return {
+    baseUrl,
+    merchantId: PAYSTATION_MERCHANT_ID,
+    password: PAYSTATION_PASSWORD,
+    backendUrl,
+    frontendUrl,
+  };
+}
+
+async function payStationFetch(path, options) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    return await fetch(new URL(path, getPayStationConfig().baseUrl), {
+      ...options,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (error.name === "AbortError") {
+      throw httpError(502, "PayStation did not respond in time.");
+    }
+    throw httpError(502, "Could not connect to PayStation.");
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function readPayStationResponse(response) {
+  let result;
+  try {
+    result = JSON.parse(await response.text());
+  } catch {
+    throw httpError(502, "PayStation returned an invalid response.");
+  }
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    throw httpError(502, "PayStation returned an invalid response.");
+  }
+  if (!response.ok || String(result.status_code) !== "200") {
+    throw httpError(502, "PayStation could not process the payment request.");
+  }
+  return result;
+}
+
+async function initiatePayStationPayment({ orderId, totalCents, shippingAddress, email, orderItems }) {
+  const config = getPayStationConfig();
+  const invoiceNumber = `${Date.now()}${String(orderId).padStart(8, "0")}`;
+  const callbackUrl = new URL("/api/paystation/callback", config.backendUrl);
+  callbackUrl.searchParams.set("orderId", String(orderId));
+  const body = new URLSearchParams({
+    merchantId: config.merchantId,
+    password: config.password,
+    invoice_number: invoiceNumber,
+    currency: "BDT",
+    payment_amount: String(totalCents / 100),
+    pay_with_charge: "0",
+    reference: `Book order ${orderId}`,
+    cust_name: shippingAddress.customerName,
+    cust_phone: shippingAddress.customerPhone,
+    cust_email: email,
+    cust_address: shippingAddress.deliveryAddress,
+    callback_url: callbackUrl.toString(),
+    checkout_items: JSON.stringify(orderItems.map(({ bookId, title, quantity }) => ({
+      bookId,
+      title,
+      quantity,
+    }))),
+  });
+  const response = await payStationFetch("/initiate-payment", {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body,
+  });
+  const result = await readPayStationResponse(response);
+  if (result.status !== "success" || String(result.invoice_number) !== invoiceNumber) {
+    throw httpError(502, "PayStation could not create the checkout session.");
+  }
+
+  let paymentUrl;
+  try {
+    paymentUrl = new URL(result.payment_url);
+  } catch {
+    throw httpError(502, "PayStation returned an invalid checkout URL.");
+  }
+  if (
+    paymentUrl.protocol !== "https:"
+    || (paymentUrl.hostname !== "paystation.com.bd" && !paymentUrl.hostname.endsWith(".paystation.com.bd"))
+  ) {
+    throw httpError(502, "PayStation returned an untrusted checkout URL.");
+  }
+
+  return { invoiceNumber, paymentUrl: paymentUrl.toString() };
+}
+
+async function getPayStationTransaction(invoiceNumber) {
+  const config = getPayStationConfig();
+  const response = await payStationFetch("/transaction-status", {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/x-www-form-urlencoded",
+      merchantId: config.merchantId,
+    },
+    body: new URLSearchParams({ invoice_number: invoiceNumber }),
+  });
+  const result = await readPayStationResponse(response);
+  const transaction = result.data;
+  if (
+    result.status !== "success"
+    || !transaction
+    || String(transaction.invoice_number) !== invoiceNumber
+  ) {
+    throw httpError(502, "PayStation could not verify this transaction.");
+  }
+
+  const amount = Number(transaction.payment_amount);
+  const amountCents = Math.round(amount * 100);
+  if (!Number.isFinite(amount) || !Number.isSafeInteger(amountCents)) {
+    throw httpError(502, "PayStation returned an invalid transaction amount.");
+  }
+
+  const status = String(transaction.trx_status).toLowerCase();
+  if (!["success", "processing", "failed", "refund"].includes(status)) {
+    throw httpError(502, "PayStation returned an unknown transaction status.");
+  }
+  return {
+    status,
+    amountCents,
+    transactionId: typeof transaction.trx_id === "string" ? transaction.trx_id : "",
+  };
+}
+
+async function settlePayStationTransaction(invoiceNumber) {
+  const [payments] = await db.execute(
+    `SELECT o.order_id AS orderId, o.status AS orderStatus,
+            p.payment_status AS paymentStatus, p.amount
+     FROM payments p
+     INNER JOIN orders o ON o.order_id = p.order_id
+     WHERE p.gateway_invoice_number = ?`,
+    [invoiceNumber]
+  );
+  if (payments.length === 0) {
+    throw httpError(404, "PayStation invoice was not found.");
+  }
+
+  const expectedAmountCents = Math.round(Number(payments[0].amount) * 100);
+  const transaction = await getPayStationTransaction(invoiceNumber);
+  if (!Number.isSafeInteger(expectedAmountCents) || transaction.amountCents !== expectedAmountCents) {
+    throw httpError(409, "PayStation transaction amount does not match the order.");
+  }
+
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [lockedPayments] = await connection.execute(
+      `SELECT o.order_id AS orderId, o.status AS orderStatus,
+              p.payment_status AS paymentStatus
+       FROM payments p
+       INNER JOIN orders o ON o.order_id = p.order_id
+       WHERE p.gateway_invoice_number = ?
+       FOR UPDATE`,
+      [invoiceNumber]
+    );
+    if (lockedPayments.length === 0) {
+      throw httpError(404, "PayStation invoice was not found.");
+    }
+
+    const order = lockedPayments[0];
+    if (transaction.status === "success") {
+      await connection.execute(
+        `UPDATE payments
+         SET payment_status = 'Paid',
+             payment_date = COALESCE(payment_date, CURRENT_TIMESTAMP),
+             gateway_transaction_id = COALESCE(NULLIF(?, ''), gateway_transaction_id)
+         WHERE gateway_invoice_number = ? AND payment_status <> 'Refunded'`,
+        [transaction.transactionId, invoiceNumber]
+      );
+    } else if (transaction.status === "refund") {
+      await connection.execute(
+        `UPDATE payments
+         SET payment_status = 'Refunded',
+             gateway_transaction_id = COALESCE(NULLIF(?, ''), gateway_transaction_id)
+         WHERE gateway_invoice_number = ?`,
+        [transaction.transactionId, invoiceNumber]
+      );
+    } else if (
+      transaction.status === "failed"
+      && order.paymentStatus !== "Paid"
+      && order.paymentStatus !== "Refunded"
+      && order.orderStatus !== "Cancelled"
+    ) {
+      await restoreOrderStock(connection, Number(order.orderId));
+      await connection.execute(
+        "UPDATE orders SET status = 'Cancelled' WHERE order_id = ?",
+        [order.orderId]
+      );
+    }
+
+    await connection.commit();
+    return {
+      orderId: Number(order.orderId),
+      status: transaction.status,
+      totalAmount: centsToAmount(expectedAmountCents),
+    };
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
+function payStationReturnUrl(frontendUrl, result) {
+  const returnUrl = new URL("/cart", frontendUrl);
+  returnUrl.searchParams.set("payment", result.status);
+  returnUrl.searchParams.set("orderId", String(result.orderId));
+  returnUrl.searchParams.set("totalAmount", result.totalAmount);
+  return returnUrl.toString();
 }
 
 app.get("/api/books", async (req, res, next) => {
@@ -1281,10 +1525,61 @@ app.get("/api/orders", requireFirebaseUser(), async (req, res, next) => {
   }
 });
 
+app.get("/api/paystation/callback", async (req, res, next) => {
+  const orderId = Number(req.query.orderId);
+  if (!Number.isSafeInteger(orderId) || orderId < 1) {
+    return res.status(400).json({ error: "Order ID must be a positive integer." });
+  }
+
+  let config;
+  let payments;
+  try {
+    config = getPayStationConfig();
+    [payments] = await db.execute(
+      "SELECT gateway_invoice_number FROM payments WHERE order_id = ? AND payment_method = 'PayStation'",
+      [orderId]
+    );
+    if (payments.length === 0 || !payments[0].gateway_invoice_number) {
+      throw httpError(404, "PayStation payment was not found for this order.");
+    }
+  } catch (error) {
+    return next(error);
+  }
+
+  try {
+    const result = await settlePayStationTransaction(payments[0].gateway_invoice_number);
+    return res.redirect(303, payStationReturnUrl(config.frontendUrl, result));
+  } catch (error) {
+    console.error("PayStation callback verification failed:", error);
+    return res.redirect(303, payStationReturnUrl(config.frontendUrl, {
+      orderId,
+      status: "processing",
+      totalAmount: "",
+    }));
+  }
+});
+
+app.post("/api/paystation/ipn", async (req, res, next) => {
+  const invoiceNumber = typeof req.body?.invoice_number === "string"
+    ? req.body.invoice_number.trim()
+    : "";
+  if (!invoiceNumber) {
+    return res.status(400).json({ error: "A PayStation invoice number is required." });
+  }
+
+  try {
+    const result = await settlePayStationTransaction(invoiceNumber);
+    return res.json({ status: "success", orderId: result.orderId });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 app.post("/api/orders", requireFirebaseUser(), async (req, res, next) => {
   let connection;
   try {
-    const { items, shippingAddress } = validateOrderRequest(req.body);
+    const { items, shippingAddress, paymentMethod } = validateOrderRequest(req.body);
+    if (paymentMethod === "paystation") getPayStationConfig();
     connection = await db.getConnection();
     await connection.beginTransaction();
     const customerId = await getOrCreateCustomer(connection, req.user, shippingAddress);
@@ -1384,11 +1679,34 @@ app.post("/api/orders", requireFirebaseUser(), async (req, res, next) => {
       itemValues
     );
 
+    let payStationPayment = null;
+    if (paymentMethod === "paystation") {
+      if (totalCents <= 0) {
+        throw httpError(400, "PayStation requires a positive order total.");
+      }
+      if (totalCents % 100 !== 0) {
+        throw httpError(400, "PayStation requires a whole-taka order total.");
+      }
+      payStationPayment = await initiatePayStationPayment({
+        orderId,
+        totalCents,
+        shippingAddress,
+        email: req.user.email,
+        orderItems,
+      });
+    }
+
     await connection.execute(
       `INSERT INTO payments (
-         order_id, payment_method, payment_status, payment_date, amount
-       ) VALUES (?, 'Cash on Delivery', 'Pending', NULL, ?)`,
-      [orderId, centsToAmount(totalCents)]
+         order_id, payment_method, payment_status, payment_date, amount,
+         gateway_invoice_number
+       ) VALUES (?, ?, 'Pending', NULL, ?, ?)`,
+      [
+        orderId,
+        paymentMethod === "paystation" ? "PayStation" : "Cash on Delivery",
+        centsToAmount(totalCents),
+        payStationPayment?.invoiceNumber || null,
+      ]
     );
 
     for (const item of orderItems) {
@@ -1421,8 +1739,9 @@ app.post("/api/orders", requireFirebaseUser(), async (req, res, next) => {
     return res.status(201).json({
       orderId: Number(orderId),
       totalAmount: centsToAmount(totalCents),
-      paymentMethod: "Cash on Delivery",
+      paymentMethod: paymentMethod === "paystation" ? "PayStation" : "Cash on Delivery",
       status: "Pending",
+      ...(payStationPayment ? { paymentUrl: payStationPayment.paymentUrl } : {}),
     });
   } catch (error) {
     if (connection) await connection.rollback();

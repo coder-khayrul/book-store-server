@@ -15,10 +15,12 @@
    preserve those totals and remove that table instead.
 7. Apply `migrations/007_categories.sql` once to create standalone categories
    and link existing books to their current category names.
-8. Set the MySQL credentials in `.env` if they differ from the defaults.
-9. Configure Firebase Admin credentials as described below.
-10. From this folder, run `npm install` once, then `npm run dev` (or `npm start`).
-11. The API listens on `http://localhost:5000` by default.
+8. Apply `migrations/008_paystation_payments.sql` once to store PayStation invoice
+   and transaction references.
+9. Set the MySQL credentials in `.env` if they differ from the defaults.
+10. Configure Firebase Admin credentials as described below.
+11. From this folder, run `npm install` once, then `npm run dev` (or `npm start`).
+12. The API listens on `http://localhost:5000` by default.
 
 The client uses `http://localhost:5000/api` by default. To change it, set
 `VITE_API_URL` in the client's environment and restart the Vite dev server.
@@ -78,7 +80,8 @@ best-selling book totals, and charts paid sales over the last six months.
 ## Checkout
 
 - `POST /api/orders` requires a Firebase ID token in the `Authorization: Bearer`
-  header and accepts the cart, delivery details, and `cash_on_delivery` payment method.
+  header and accepts the cart, delivery details, and `cash_on_delivery` or
+  `paystation` payment method.
 - The server calculates the total from current database prices, checks and reserves
   stock within a transaction, and stores orders in the existing `orders`,
   `order_items`, and `payments` tables.
@@ -89,5 +92,13 @@ best-selling book totals, and charts paid sales over the last six months.
   records and relationships are retained.
 - Stock changes are synchronized between `books.quantity` and
   `inventory.stock_quantity`.
-- Cash on delivery is the only supported payment method. New orders start with
-  `Pending` order and payment statuses.
+- Checkout supports cash on delivery and PayStation hosted checkout. New orders
+  start with `Pending` order and payment statuses.
+- Configure `PAYSTATION_BASE_URL`, `PAYSTATION_MERCHANT_ID`,
+  `PAYSTATION_PASSWORD`, `BACKEND_URL`, and `FRONTEND_URL` in the server `.env`.
+  Keep the merchant password server-side. The PayStation callback verifies the
+  invoice and amount with PayStation before marking an order paid. For
+  asynchronous updates, configure the merchant IPN URL as
+  `BACKEND_URL/api/paystation/ipn`; the backend verifies IPN invoices with the
+  PayStation transaction-status API before updating an order.
+- PayStation currently requires whole-taka order totals.
